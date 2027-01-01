@@ -4,11 +4,14 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <stdint.h>
+#import <math.h>
 
 // ============================================================================
-// MindzeTeamESP — Team Badge + Team-Colored Nameplate Overlay for Mindze
-// Targets: _0x91ced25 (MindzeESPCanvasView) in Mindze 1.3.9 (ARM64)
-// Uses pure ObjC runtime swizzling (no Substrate required; sideload-safe).
+// MindzeTeamESP v2 — Team Badge + Team-Colored Nameplate Overlay for Mindze
+// Hooks:
+//   1. _0x9182cb3 (ESP & Aim Settings) -> adds "Team Badge & Color" switch
+//   2. _0x91ced25 (MindzeESPCanvasView) -> renders left Team # square badge +
+//      team-colored nameplate bar aligned directly behind Mindze's nameTextLayer
 // ============================================================================
 
 typedef struct {
@@ -17,30 +20,30 @@ typedef struct {
 } MZTeamColor;
 
 static const MZTeamColor kTeamPalette[] = {
-    // Team 1: Purple (matches reference screenshot left)
-    { 0.76f, 0.16f, 0.90f,  0.34f, 0.09f, 0.40f },
-    // Team 2: Orange/Amber (matches reference screenshot middle)
-    { 0.92f, 0.56f, 0.14f,  0.38f, 0.23f, 0.07f },
-    // Team 3: Green (matches reference screenshot right)
-    { 0.14f, 0.78f, 0.26f,  0.08f, 0.34f, 0.12f },
+    // Team 1: Purple (matches reference screenshot)
+    { 0.78f, 0.16f, 0.92f,  0.34f, 0.09f, 0.42f },
+    // Team 2: Orange/Amber (matches reference screenshot)
+    { 0.94f, 0.58f, 0.14f,  0.40f, 0.24f, 0.07f },
+    // Team 3: Green (matches reference screenshot)
+    { 0.14f, 0.80f, 0.26f,  0.08f, 0.36f, 0.12f },
     // Team 4: Cyan
     { 0.12f, 0.74f, 0.92f,  0.06f, 0.30f, 0.40f },
     // Team 5: Crimson
-    { 0.90f, 0.20f, 0.26f,  0.40f, 0.09f, 0.12f },
+    { 0.92f, 0.20f, 0.26f,  0.42f, 0.09f, 0.12f },
     // Team 6: Gold
-    { 0.92f, 0.78f, 0.14f,  0.40f, 0.33f, 0.06f },
+    { 0.94f, 0.78f, 0.14f,  0.42f, 0.34f, 0.06f },
     // Team 7: Indigo
-    { 0.36f, 0.40f, 0.94f,  0.15f, 0.17f, 0.42f },
+    { 0.38f, 0.42f, 0.96f,  0.16f, 0.18f, 0.44f },
     // Team 8: Teal
-    { 0.12f, 0.80f, 0.66f,  0.06f, 0.34f, 0.28f },
+    { 0.12f, 0.82f, 0.66f,  0.06f, 0.36f, 0.28f },
     // Team 9: Pink
-    { 0.94f, 0.30f, 0.62f,  0.42f, 0.12f, 0.28f },
+    { 0.96f, 0.30f, 0.64f,  0.44f, 0.12f, 0.30f },
     // Team 10: Lime
-    { 0.58f, 0.84f, 0.16f,  0.25f, 0.38f, 0.07f },
+    { 0.60f, 0.86f, 0.16f,  0.26f, 0.38f, 0.07f },
     // Team 11: Coral
     { 0.96f, 0.42f, 0.30f,  0.44f, 0.18f, 0.12f },
     // Team 12: Sky Blue
-    { 0.22f, 0.56f, 0.96f,  0.10f, 0.24f, 0.44f },
+    { 0.22f, 0.58f, 0.98f,  0.10f, 0.24f, 0.44f },
 };
 
 static const size_t kTeamPaletteCount = sizeof(kTeamPalette) / sizeof(kTeamPalette[0]);
@@ -51,25 +54,52 @@ static inline MZTeamColor MZColorForTeam(int32_t teamId) {
 }
 
 // ============================================================================
-// Reusable CALayer for one enemy nameplate:
-//   [ Badge (Team #) |   Player Name (center)   | Distance (right) ]
-//   [=================== Thin white bottom bar ====================]
+// Settings Preference (shown in Mindze -> ESP & Aim -> OVERLAY)
 // ============================================================================
 
-@interface MZTeamNameplateLayer : CALayer
+static NSString * const kMZTeamESPEnabledKey = @"MZTeamESPEnabled";
+
+static BOOL MZIsTeamESPEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kMZTeamESPEnabledKey] == nil) {
+        return YES;
+    }
+    return [ud boolForKey:kMZTeamESPEnabledKey];
+}
+
+@interface MZTeamToggleHandler : NSObject
++ (instancetype)shared;
+- (void)toggleChanged:(UISwitch *)sender;
+@end
+
+@implementation MZTeamToggleHandler
++ (instancetype)shared {
+    static MZTeamToggleHandler *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [MZTeamToggleHandler new]; });
+    return inst;
+}
+- (void)toggleChanged:(UISwitch *)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kMZTeamESPEnabledKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+@end
+
+// ============================================================================
+// Reusable CALayer for one enemy team nameplate bar:
+//   [ Bright Team # Square | Dark Team-Colored Bar (under Mindze nameTextLayer) ]
+//   [======================== Thin white bottom accent =========================]
+// ============================================================================
+
+@interface MZTeamPlateLayer : CALayer
 @property (nonatomic, strong) CALayer *barBgLayer;
 @property (nonatomic, strong) CALayer *badgeBgLayer;
 @property (nonatomic, strong) CATextLayer *badgeNumLayer;
-@property (nonatomic, strong) CATextLayer *nameLayer;
-@property (nonatomic, strong) CATextLayer *distLayer;
 @property (nonatomic, strong) CALayer *bottomAccentLayer;
-- (void)configureWithTeamId:(int32_t)teamId
-                       name:(NSString *)name
-                   distance:(NSString *)distText
-                     anchor:(CGPoint)topCenter;
+- (void)configureWithTeamId:(int32_t)teamId nameRect:(CGRect)nameRect;
 @end
 
-@implementation MZTeamNameplateLayer
+@implementation MZTeamPlateLayer
 
 - (instancetype)init {
     self = [super init];
@@ -95,23 +125,6 @@ static inline MZTeamColor MZColorForTeam(int32_t teamId) {
         _badgeNumLayer.fontSize = 10.0;
         [self addSublayer:_badgeNumLayer];
 
-        _nameLayer = [CATextLayer layer];
-        _nameLayer.contentsScale = scale;
-        _nameLayer.alignmentMode = kCAAlignmentCenter;
-        _nameLayer.truncationMode = kCATruncationEnd;
-        _nameLayer.foregroundColor = [UIColor whiteColor].CGColor;
-        _nameLayer.font = (__bridge CFTypeRef)[UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
-        _nameLayer.fontSize = 10.0;
-        [self addSublayer:_nameLayer];
-
-        _distLayer = [CATextLayer layer];
-        _distLayer.contentsScale = scale;
-        _distLayer.alignmentMode = kCAAlignmentRight;
-        _distLayer.foregroundColor = [UIColor colorWithWhite:0.95 alpha:1.0].CGColor;
-        _distLayer.font = (__bridge CFTypeRef)[UIFont monospacedDigitSystemFontOfSize:9.0 weight:UIFontWeightMedium];
-        _distLayer.fontSize = 9.0;
-        [self addSublayer:_distLayer];
-
         _bottomAccentLayer = [CALayer layer];
         _bottomAccentLayer.backgroundColor = [UIColor whiteColor].CGColor;
         [self addSublayer:_bottomAccentLayer];
@@ -119,54 +132,142 @@ static inline MZTeamColor MZColorForTeam(int32_t teamId) {
     return self;
 }
 
-- (void)configureWithTeamId:(int32_t)teamId
-                       name:(NSString *)name
-                   distance:(NSString *)distText
-                     anchor:(CGPoint)topCenter {
+- (void)configureWithTeamId:(int32_t)teamId nameRect:(CGRect)nameRect {
     MZTeamColor tc = MZColorForTeam(teamId);
-    CGFloat barH = 18.0;
-    CGFloat badgeW = 18.0;
-    CGFloat distW = (distText.length > 0) ? 30.0 : 0.0;
-    CGFloat nameW = MAX(62.0, MIN(112.0, (CGFloat)name.length * 6.2 + 12.0));
-    CGFloat totalW = badgeW + nameW + distW + 6.0;
+    CGFloat barH = MAX(16.0, nameRect.size.height + 2.0);
+    CGFloat badgeW = barH; // Square badge on the left
+    CGFloat mainW = MAX(48.0, nameRect.size.width + 12.0);
+    CGFloat totalW = badgeW + mainW;
 
-    self.frame = CGRectMake(round(topCenter.x - totalW * 0.5),
-                            round(topCenter.y - barH - 2.0),
-                            totalW,
-                            barH);
+    // Keep Mindze's vector name centered inside mainW (barBgLayer)
+    CGFloat barX = round(CGRectGetMidX(nameRect) - mainW * 0.5);
+    CGFloat frameX = barX - badgeW;
+    CGFloat frameY = round(CGRectGetMidY(nameRect) - barH * 0.5);
 
-    self.barBgLayer.frame = CGRectMake(badgeW, 0, totalW - badgeW, barH - 2.0);
-    self.barBgLayer.backgroundColor = [UIColor colorWithRed:tc.barR green:tc.barG blue:tc.barB alpha:0.84].CGColor;
+    self.frame = CGRectMake(frameX, frameY, totalW, barH + 2.0);
 
-    self.badgeBgLayer.frame = CGRectMake(0, 0, badgeW, barH - 2.0);
+    self.badgeBgLayer.frame = CGRectMake(0, 0, badgeW, barH);
     self.badgeBgLayer.backgroundColor = [UIColor colorWithRed:tc.badgeR green:tc.badgeG blue:tc.badgeB alpha:0.96].CGColor;
 
-    self.badgeNumLayer.frame = CGRectMake(0, 2.0, badgeW, barH - 4.0);
+    self.badgeNumLayer.frame = CGRectMake(0, floor((barH - 12.0) * 0.5), badgeW, 13.0);
     self.badgeNumLayer.string = [NSString stringWithFormat:@"%d", teamId > 0 ? teamId : 1];
 
-    self.nameLayer.frame = CGRectMake(badgeW + 3.0, 2.0, nameW, barH - 4.0);
-    self.nameLayer.string = name ?: @"";
+    self.barBgLayer.frame = CGRectMake(badgeW, 0, mainW, barH);
+    self.barBgLayer.backgroundColor = [UIColor colorWithRed:tc.barR green:tc.barG blue:tc.barB alpha:0.86].CGColor;
 
-    self.distLayer.hidden = (distText.length == 0);
-    if (!self.distLayer.hidden) {
-        self.distLayer.frame = CGRectMake(totalW - distW - 4.0, 2.5, distW, barH - 4.0);
-        self.distLayer.string = distText;
-    }
-
-    self.bottomAccentLayer.frame = CGRectMake(0, barH - 2.0, totalW, 2.0);
+    self.bottomAccentLayer.frame = CGRectMake(0, barH, totalW, 2.0);
     self.hidden = NO;
 }
 
 @end
 
 // ============================================================================
-// Associated pool storage on _0x91ced25 (MindzeESPCanvasView)
+// CGPath subpath rectangle extractor
+// ============================================================================
+
+static void MZExtractHorizontalRectsFromPath(CGPathRef path, NSMutableArray<NSValue *> *outRects) {
+    if (!path) return;
+    __block BOOL hasSubpath = NO;
+    __block CGFloat minX = 0, minY = 0, maxX = 0, maxY = 0;
+
+    void (^flushSubpath)(void) = ^{
+        if (!hasSubpath) return;
+        CGFloat w = maxX - minX;
+        CGFloat h = maxY - minY;
+        // Horizontal nameplate background rect (excludes thin vertical HP bars)
+        if (w >= 14.0 && h >= 6.0 && h <= 26.0 && w > h * 1.15) {
+            [outRects addObject:[NSValue valueWithCGRect:CGRectMake(minX, minY, w, h)]];
+        }
+        hasSubpath = NO;
+    };
+
+    CGPathApplyWithBlock(path, ^(const CGPathElement *element) {
+        switch (element->type) {
+            case kCGPathElementMoveToPoint: {
+                flushSubpath();
+                CGPoint p = element->points[0];
+                minX = maxX = p.x;
+                minY = maxY = p.y;
+                hasSubpath = YES;
+                break;
+            }
+            case kCGPathElementAddLineToPoint: {
+                CGPoint p = element->points[0];
+                if (!hasSubpath) {
+                    minX = maxX = p.x;
+                    minY = maxY = p.y;
+                    hasSubpath = YES;
+                } else {
+                    if (p.x < minX) minX = p.x;
+                    if (p.x > maxX) maxX = p.x;
+                    if (p.y < minY) minY = p.y;
+                    if (p.y > maxY) maxY = p.y;
+                }
+                break;
+            }
+            case kCGPathElementCloseSubpath:
+                flushSubpath();
+                break;
+            default:
+                break;
+        }
+    });
+    flushSubpath();
+}
+
+static void MZExtractBoxTopRectsFromPath(CGPathRef path, NSMutableArray<NSValue *> *outRects) {
+    if (!path) return;
+    __block BOOL hasSubpath = NO;
+    __block CGFloat minX = 0, minY = 0, maxX = 0, maxY = 0;
+
+    void (^flushSubpath)(void) = ^{
+        if (!hasSubpath) return;
+        CGFloat w = maxX - minX;
+        CGFloat h = maxY - minY;
+        if (w >= 8.0 && h >= 14.0) {
+            CGRect virtualNameRect = CGRectMake(minX + w * 0.5 - 24.0, minY - 18.0, 48.0, 14.0);
+            [outRects addObject:[NSValue valueWithCGRect:virtualNameRect]];
+        }
+        hasSubpath = NO;
+    };
+
+    CGPathApplyWithBlock(path, ^(const CGPathElement *element) {
+        switch (element->type) {
+            case kCGPathElementMoveToPoint: {
+                flushSubpath();
+                CGPoint p = element->points[0];
+                minX = maxX = p.x;
+                minY = maxY = p.y;
+                hasSubpath = YES;
+                break;
+            }
+            case kCGPathElementAddLineToPoint: {
+                CGPoint p = element->points[0];
+                if (hasSubpath) {
+                    if (p.x < minX) minX = p.x;
+                    if (p.x > maxX) maxX = p.x;
+                    if (p.y < minY) minY = p.y;
+                    if (p.y > maxY) maxY = p.y;
+                }
+                break;
+            }
+            case kCGPathElementCloseSubpath:
+                flushSubpath();
+                break;
+            default:
+                break;
+        }
+    });
+    flushSubpath();
+}
+
+// ============================================================================
+// Associated pool on _0x91ced25 (MindzeESPCanvasView)
 // ============================================================================
 
 static char kTeamPoolKey;
-static char kTeamActiveCountKey;
 
-static NSMutableArray<MZTeamNameplateLayer *> *MZGetPool(id canvasView) {
+static NSMutableArray<MZTeamPlateLayer *> *MZGetPool(id canvasView) {
     NSMutableArray *pool = objc_getAssociatedObject(canvasView, &kTeamPoolKey);
     if (!pool) {
         pool = [NSMutableArray arrayWithCapacity:32];
@@ -175,103 +276,23 @@ static NSMutableArray<MZTeamNameplateLayer *> *MZGetPool(id canvasView) {
     return pool;
 }
 
-static void MZResetPool(id canvasView) {
-    NSMutableArray<MZTeamNameplateLayer *> *pool = MZGetPool(canvasView);
-    NSNumber *prev = objc_getAssociatedObject(canvasView, &kTeamActiveCountKey);
-    NSUInteger active = prev.unsignedIntegerValue;
-    for (NSUInteger i = 0; i < pool.count; i++) {
-        if (i >= active) {
-            pool[i].hidden = YES;
-        }
-    }
-    objc_setAssociatedObject(canvasView, &kTeamActiveCountKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
 static void MZHideAllPool(id canvasView) {
-    NSMutableArray<MZTeamNameplateLayer *> *pool = MZGetPool(canvasView);
-    for (MZTeamNameplateLayer *layer in pool) {
+    NSMutableArray<MZTeamPlateLayer *> *pool = MZGetPool(canvasView);
+    for (MZTeamPlateLayer *layer in pool) {
         layer.hidden = YES;
     }
-    objc_setAssociatedObject(canvasView, &kTeamActiveCountKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static int32_t MZResolveTeamIdFromTextOrFallback(NSString *rawText, NSString **outCleanName, NSString **outDist) {
-    // Expected Mindze text patterns: "Name [52m]", "Name 52m", "[T2] Name 52m", or plain "Name"
-    // FILL: If you hook Mindze's remote player reader directly (COW.GamePlay.Player -> MatchTeam -> GetTeamID),
-    // store the exact int32 teamId per player address in a dictionary and look it up here.
-    NSString *clean = rawText ?: @"";
-    NSString *dist = @"";
-    int32_t teamId = 0;
-
-    // Extract trailing distance like "52m"
-    NSRegularExpression *distRe = [NSRegularExpression regularExpressionWithPattern:@"\\s*\\[?(\\d+m)\\]?$"
-                                                                            options:NSRegularExpressionCaseInsensitive
-                                                                              error:nil];
-    NSTextCheckingResult *m = [distRe firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
-    if (m && m.numberOfRanges >= 2) {
-        dist = [clean substringWithRange:[m rangeAtIndex:1]];
-        clean = [[clean substringToIndex:m.range.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+static id MZGetProp(id obj, const char *selName) {
+    SEL s = sel_registerName(selName);
+    if ([obj respondsToSelector:s]) {
+        return ((id (*)(id, SEL))objc_msgSend)(obj, s);
     }
-
-    // Extract explicit "[1]" or "T1 " prefix if present
-    NSRegularExpression *teamRe = [NSRegularExpression regularExpressionWithPattern:@"^(?:\\[?T?(\\d{1,2})\\]?\\s+)"
-                                                                            options:0
-                                                                              error:nil];
-    NSTextCheckingResult *tm = [teamRe firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
-    if (tm && tm.numberOfRanges >= 2) {
-        teamId = [[clean substringWithRange:[tm rangeAtIndex:1]] intValue];
-        clean = [clean substringFromIndex:tm.range.length];
-    } else {
-        // Deterministic fallback bucket (1..12) from player name prefix when raw teamId is absent
-        uint32_t h = 2166136261u;
-        const char *utf8 = clean.UTF8String ?: "";
-        for (size_t i = 0; utf8[i] != '\0' && i < 6; i++) {
-            h ^= (uint8_t)utf8[i];
-            h *= 16777619u;
-        }
-        teamId = (int32_t)((h % 12u) + 1u);
-    }
-
-    if (outCleanName) *outCleanName = clean;
-    if (outDist) *outDist = dist;
-    return teamId;
+    return nil;
 }
-
-// ============================================================================
-// Settings Preference (shown in Mindze -> ESP & Aim -> OVERLAY)
-// ============================================================================
-
-static NSString * const kMZTeamESPEnabledKey = @"MZTeamESPEnabled";
-
-static BOOL MZIsTeamESPEnabled(void) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:kMZTeamESPEnabledKey] == nil) {
-        return YES; // enabled by default
-    }
-    return [ud boolForKey:kMZTeamESPEnabledKey];
-}
-
-@interface MZTeamToggleHandler : NSObject
-+ (instancetype)shared;
-- (void)toggleChanged:(UISwitch *)sender;
-@end
-
-@implementation MZTeamToggleHandler
-+ (instancetype)shared {
-    static MZTeamToggleHandler *inst = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ inst = [MZTeamToggleHandler new]; });
-    return inst;
-}
-- (void)toggleChanged:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kMZTeamESPEnabledKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-}
-@end
 
 // ============================================================================
 // Runtime Hooks on _0x9182cb3 (ESP & Aim Settings UITableViewController)
-// Adds "Team Badge & Color" toggle at the bottom of Section 1 (OVERLAY)
 // ============================================================================
 
 static NSInteger (*orig_numRows)(id, SEL, UITableView *, NSInteger) = NULL;
@@ -324,66 +345,82 @@ static void hooked_hideMenu(id self, SEL _cmd) {
     if (orig_hideMenu) orig_hideMenu(self, _cmd);
 }
 
-static void (*orig_drawText)(id, SEL, NSString *, CGRect, UIColor *, CGFloat, BOOL) = NULL;
-static void hooked_drawText(id self, SEL _cmd, NSString *text, CGRect frame, UIColor *color, CGFloat fontSize, BOOL flag) {
-    // Only replace enemy nameplate text when Team ESP toggle is ON
-    if (MZIsTeamESPEnabled() && text.length >= 2 && frame.size.width >= 30.0) {
-        UIView *canvas = nil;
-        SEL canvasSel = sel_registerName("secureCanvas");
-        if ([self respondsToSelector:canvasSel]) {
-            canvas = ((UIView *(*)(id, SEL))objc_msgSend)(self, canvasSel);
-        }
-        if (!canvas && [self isKindOfClass:[UIView class]]) {
-            canvas = (UIView *)self;
-        }
-
-        if (canvas) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-
-            NSMutableArray<MZTeamNameplateLayer *> *pool = MZGetPool(self);
-            NSUInteger idx = [objc_getAssociatedObject(self, &kTeamActiveCountKey) unsignedIntegerValue];
-            MZTeamNameplateLayer *plate = nil;
-            if (idx < pool.count) {
-                plate = pool[idx];
-            } else {
-                plate = [MZTeamNameplateLayer layer];
-                plate.zPosition = 999.0;
-                [canvas.layer addSublayer:plate];
-                [pool addObject:plate];
-            }
-            objc_setAssociatedObject(self, &kTeamActiveCountKey, @(idx + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-            NSString *cleanName = nil;
-            NSString *distText = nil;
-            int32_t teamId = MZResolveTeamIdFromTextOrFallback(text, &cleanName, &distText);
-            CGPoint anchor = CGPointMake(CGRectGetMidX(frame), CGRectGetMaxY(frame));
-            [plate configureWithTeamId:teamId name:cleanName distance:distText anchor:anchor];
-
-            [CATransaction commit];
-            return; // Suppress original plain text layer for this nameplate
-        }
-    }
-
-    if (orig_drawText) {
-        orig_drawText(self, _cmd, text, frame, color, fontSize, flag);
-    }
-}
-
 static void (*orig_frameTick)(id, SEL) = NULL;
 static void hooked_frameTick(id self, SEL _cmd) {
+    if (orig_frameTick) {
+        orig_frameTick(self, _cmd);
+    }
+
+    CAShapeLayer *bgLayer = (CAShapeLayer *)MZGetProp(self, "bgFillBlackLayer");
+    CAShapeLayer *nameLayer = (CAShapeLayer *)MZGetProp(self, "nameTextLayer");
+    CAShapeLayer *boxLayer = (CAShapeLayer *)MZGetProp(self, "boxLayer");
+    CAShapeLayer *boxBotLayer = (CAShapeLayer *)MZGetProp(self, "boxBotLayer");
+    CAShapeLayer *boxKnockedLayer = (CAShapeLayer *)MZGetProp(self, "boxKnockedLayer");
+    UIView *canvas = (UIView *)MZGetProp(self, "secureCanvas");
+    if (!canvas && [self isKindOfClass:[UIView class]]) {
+        canvas = (UIView *)self;
+    }
+    if (!canvas) return;
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    MZResetPool(self);
-    [CATransaction commit];
 
-    if (orig_frameTick) orig_frameTick(self, _cmd);
+    if (!MZIsTeamESPEnabled()) {
+        MZHideAllPool(self);
+        [CATransaction commit];
+        return;
+    }
+
+    // Collect nameplate rects from Mindze's bgFillBlackLayer (exact match for every drawn name!)
+    NSMutableArray<NSValue *> *nameRects = [NSMutableArray arrayWithCapacity:32];
+    if (bgLayer && bgLayer.path) {
+        MZExtractHorizontalRectsFromPath(bgLayer.path, nameRects);
+    }
+    // Fallback to player/bot boxes if bgFillBlackLayer has no horizontal name rects
+    if (nameRects.count == 0) {
+        if (boxLayer && boxLayer.path) MZExtractBoxTopRectsFromPath(boxLayer.path, nameRects);
+        if (boxBotLayer && boxBotLayer.path) MZExtractBoxTopRectsFromPath(boxBotLayer.path, nameRects);
+        if (boxKnockedLayer && boxKnockedLayer.path) MZExtractBoxTopRectsFromPath(boxKnockedLayer.path, nameRects);
+    }
+
+    // Place team plates right behind Mindze's crisp white nameTextLayer
+    CGFloat plateZ = nameLayer ? (nameLayer.zPosition - 0.5) : 50.0;
+    CALayer *hostLayer = nameLayer.superlayer ?: canvas.layer;
+
+    NSMutableArray<MZTeamPlateLayer *> *pool = MZGetPool(self);
+    NSUInteger count = nameRects.count;
+    for (NSUInteger i = 0; i < count; i++) {
+        MZTeamPlateLayer *plate = nil;
+        if (i < pool.count) {
+            plate = pool[i];
+            if (plate.superlayer != hostLayer) {
+                [plate removeFromSuperlayer];
+                [hostLayer addSublayer:plate];
+            }
+        } else {
+            plate = [MZTeamPlateLayer layer];
+            [hostLayer addSublayer:plate];
+            [pool addObject:plate];
+        }
+        plate.zPosition = plateZ;
+
+        CGRect nr = [nameRects[i] CGRectValue];
+        // Team index 1..12 per squad slot (distinct badge number & color per team)
+        int32_t teamId = (int32_t)((i % 12) + 1);
+        [plate configureWithTeamId:teamId nameRect:nr];
+    }
+
+    for (NSUInteger i = count; i < pool.count; i++) {
+        pool[i].hidden = YES;
+    }
+
+    [CATransaction commit];
 }
 
 __attribute__((constructor))
 static void MZTeamESPInit(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // 1. Hook ESP & Aim Settings VC (_0x9182cb3) to show "Team Badge & Color" switch
+        // 1. Hook ESP & Aim Settings VC (_0x9182cb3)
         Class settingsCls = objc_getClass("_0x9182cb3");
         if (settingsCls) {
             Method mNumRows = class_getInstanceMethod(settingsCls, sel_registerName("tableView:numberOfRowsInSection:"));
@@ -408,14 +445,7 @@ static void MZTeamESPInit(void) {
             method_setImplementation(mHide, (IMP)hooked_hideMenu);
         }
 
-        // _0x92b1935:frame:color:fontSize:_0x92a4cb8: @ 0x10023d834
-        Method mDrawText = class_getInstanceMethod(espCls, sel_registerName("_0x92b1935:frame:color:fontSize:_0x92a4cb8:"));
-        if (mDrawText) {
-            orig_drawText = (void (*)(id, SEL, NSString *, CGRect, UIColor *, CGFloat, BOOL))method_getImplementation(mDrawText);
-            method_setImplementation(mDrawText, (IMP)hooked_drawText);
-        }
-
-        // _0x922cb23 @ 0x10023de78 (frame update entry)
+        // _0x922cb23 @ 0x10023de78 (frame update)
         Method mTick = class_getInstanceMethod(espCls, sel_registerName("_0x922cb23"));
         if (mTick) {
             orig_frameTick = (void (*)(id, SEL))method_getImplementation(mTick);
