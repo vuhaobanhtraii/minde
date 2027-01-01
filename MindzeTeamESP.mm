@@ -7,13 +7,14 @@
 #import <math.h>
 
 // ============================================================================
-// MindzeTeamESP v3 — Team Badge + Team-Colored Nameplate Overlay for Mindze
-// Fixes in v3:
-//   - Installs hooks in +load (synchronous, no dispatch_after race in HUD proc)
-//   - Syncs toggle via both NSUserDefaults and /tmp/mz_teamesp_enabled.txt
-//   - Uses valid CATextLayer font name (@"HelveticaNeue-Bold") instead of UIFont*
-//   - Handles all CGPathElement types (incl. curves) & relaxed rect bounds
-//   - Enforces zPosition ordering: bgFillBlackLayer < TeamPlate < nameTextLayer
+// MindzeTeamESP v4 — Team Badge + Legit Neck Vector Assist for Mindze
+// Features:
+//   1. ESP & Aim -> OVERLAY: "Team Badge & Color" toggle
+//   2. ESP & Aim -> AIM:     "Legit Neck Vector" toggle
+//      - Disables blatant/silent aim & memory mods (Norecoil/FastReload/etc.)
+//      - Enforces NECK target profile (AimPos=1, Aimbot_Lite=YES, safe FOV/HS)
+//      - Draws subtle legit vector guide + neck anchor dot to nearest target
+//        inside legit FOV (pure overlay assist, zero camera memory writes).
 // ============================================================================
 
 typedef struct {
@@ -44,51 +45,95 @@ static inline MZTeamColor MZColorForTeam(int32_t teamId) {
 }
 
 // ============================================================================
-// Cross-process Settings Preference (Main App <-> HUD Daemon)
+// Cross-process Settings Preferences (Main App <-> HUD Daemon)
 // ============================================================================
 
-static NSString * const kMZTeamESPEnabledKey = @"MZTeamESPEnabled";
-static NSString * const kMZTeamESPFlagPath = @"/tmp/mz_teamesp_enabled.txt";
+static NSString * const kMZTeamESPEnabledKey   = @"MZTeamESPEnabled";
+static NSString * const kMZTeamESPFlagPath     = @"/tmp/mz_teamesp_enabled.txt";
+static NSString * const kMZLegitNeckAimKey     = @"MZLegitNeckAimEnabled";
+static NSString * const kMZLegitNeckFlagPath   = @"/tmp/mz_legit_neck_enabled.txt";
 
-static BOOL MZIsTeamESPEnabled(void) {
-    NSString *flag = [NSString stringWithContentsOfFile:kMZTeamESPFlagPath encoding:NSUTF8StringEncoding error:nil];
+static BOOL MZReadFlag(NSString *path, NSString *udKey, BOOL defaultVal) {
+    NSString *flag = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (flag.length > 0) {
         return [flag hasPrefix:@"1"];
     }
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:kMZTeamESPEnabledKey] != nil) {
-        return [ud boolForKey:kMZTeamESPEnabledKey];
+    if ([ud objectForKey:udKey] != nil) {
+        return [ud boolForKey:udKey];
     }
-    return YES;
+    return defaultVal;
 }
 
-static void MZSetTeamESPEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMZTeamESPEnabledKey];
+static void MZWriteFlag(NSString *path, NSString *udKey, BOOL val) {
+    [[NSUserDefaults standardUserDefaults] setBool:val forKey:udKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [(enabled ? @"1" : @"0") writeToFile:kMZTeamESPFlagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [(val ? @"1" : @"0") writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-@interface MZTeamToggleHandler : NSObject
+static BOOL MZIsTeamESPEnabled(void) {
+    return MZReadFlag(kMZTeamESPFlagPath, kMZTeamESPEnabledKey, YES);
+}
+
+static BOOL MZIsLegitNeckEnabled(void) {
+    return MZReadFlag(kMZLegitNeckFlagPath, kMZLegitNeckAimKey, YES);
+}
+
+static void MZApplyLegitNeckPreset(BOOL enabled) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (enabled) {
+        // Disable blatant/risky memory aim & mods
+        [ud setBool:NO forKey:@"Aimbot"];
+        [ud setBool:NO forKey:@"Norecoil"];
+        [ud setBool:NO forKey:@"FastReload"];
+        [ud setBool:NO forKey:@"InstantHeal"];
+        [ud setBool:NO forKey:@"FastWeaponSwitch"];
+        // Enforce legit Neck profile
+        [ud setBool:YES forKey:@"Aimbot_Lite"];
+        [ud setInteger:1 forKey:@"AimPos"]; // 1 = NECK
+        [ud setBool:YES forKey:@"AntiBanMax"];
+        [ud setBool:YES forKey:@"AutoVarCleanBeforeHUD"];
+        double curFov = [ud doubleForKey:@"FovSize"];
+        if (curFov <= 10.0 || curFov > 75.0) {
+            [ud setDouble:65.0 forKey:@"FovSize"];
+        }
+        double curHs = [ud doubleForKey:@"HeadshotRate"];
+        if (curHs <= 0.0 || curHs > 35.0) {
+            [ud setDouble:30.0 forKey:@"HeadshotRate"];
+        }
+        double curDist = [ud doubleForKey:@"AimDistance"];
+        if (curDist <= 10.0 || curDist > 120.0) {
+            [ud setDouble:100.0 forKey:@"AimDistance"];
+        }
+        [ud synchronize];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AimPosChangedNotification" object:nil];
+    }
+}
+
+@interface MZToggleHandler : NSObject
 + (instancetype)shared;
-- (void)toggleChanged:(UISwitch *)sender;
+- (void)teamToggleChanged:(UISwitch *)sender;
+- (void)legitNeckToggleChanged:(UISwitch *)sender;
 @end
 
-@implementation MZTeamToggleHandler
+@implementation MZToggleHandler
 + (instancetype)shared {
-    static MZTeamToggleHandler *inst = nil;
+    static MZToggleHandler *inst = nil;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ inst = [MZTeamToggleHandler new]; });
+    dispatch_once(&onceToken, ^{ inst = [MZToggleHandler new]; });
     return inst;
 }
-- (void)toggleChanged:(UISwitch *)sender {
-    MZSetTeamESPEnabled(sender.isOn);
+- (void)teamToggleChanged:(UISwitch *)sender {
+    MZWriteFlag(kMZTeamESPFlagPath, kMZTeamESPEnabledKey, sender.isOn);
+}
+- (void)legitNeckToggleChanged:(UISwitch *)sender {
+    MZWriteFlag(kMZLegitNeckFlagPath, kMZLegitNeckAimKey, sender.isOn);
+    MZApplyLegitNeckPreset(sender.isOn);
 }
 @end
 
 // ============================================================================
-// Reusable CALayer for one enemy team nameplate bar:
-//   [ Bright Team # Square | Dark Team-Colored Bar (under Mindze nameTextLayer) ]
-//   [======================== Thin white bottom accent =========================]
+// Reusable CALayer for one enemy team nameplate bar
 // ============================================================================
 
 @interface MZTeamPlateLayer : CALayer
@@ -173,7 +218,7 @@ static void MZSetTeamESPEnabled(BOOL enabled) {
 @end
 
 // ============================================================================
-// CGPath subpath rectangle extractor (handles ALL element types)
+// CGPath subpath rectangle extractor
 // ============================================================================
 
 static void MZExtractRectsFromPath(CGPathRef path, BOOL horizontalOnly, NSMutableArray<NSValue *> *outRects) {
@@ -204,8 +249,7 @@ static void MZExtractRectsFromPath(CGPathRef path, BOOL horizontalOnly, NSMutabl
             }
         } else {
             if (w >= 6.0 && h >= 12.0) {
-                CGRect virtualNameRect = CGRectMake(minX + w * 0.5 - 22.0, minY - 17.0, 44.0, 14.0);
-                [outRects addObject:[NSValue valueWithCGRect:virtualNameRect]];
+                [outRects addObject:[NSValue valueWithCGRect:CGRectMake(minX, minY, w, h)]];
             }
         }
         hasSubpath = NO;
@@ -238,10 +282,11 @@ static void MZExtractRectsFromPath(CGPathRef path, BOOL horizontalOnly, NSMutabl
 }
 
 // ============================================================================
-// Associated pool on _0x91ced25 (MindzeESPCanvasView)
+// Associated storage on _0x91ced25 (MindzeESPCanvasView)
 // ============================================================================
 
 static char kTeamPoolKey;
+static char kNeckVectorLayerKey;
 
 static NSMutableArray<MZTeamPlateLayer *> *MZGetPool(id canvasView) {
     NSMutableArray *pool = objc_getAssociatedObject(canvasView, &kTeamPoolKey);
@@ -252,10 +297,34 @@ static NSMutableArray<MZTeamPlateLayer *> *MZGetPool(id canvasView) {
     return pool;
 }
 
-static void MZHideAllPool(id canvasView) {
+static CAShapeLayer *MZGetNeckVectorLayer(id canvasView, CALayer *hostLayer) {
+    CAShapeLayer *vec = objc_getAssociatedObject(canvasView, &kNeckVectorLayerKey);
+    if (!vec) {
+        vec = [CAShapeLayer layer];
+        vec.contentsScale = [UIScreen mainScreen].scale;
+        vec.strokeColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.65 alpha:0.92].CGColor;
+        vec.fillColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.65 alpha:0.85].CGColor;
+        vec.lineWidth = 1.4;
+        vec.zPosition = 200.0;
+        vec.actions = @{ @"path": [NSNull null], @"hidden": [NSNull null] };
+        objc_setAssociatedObject(canvasView, &kNeckVectorLayerKey, vec, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (hostLayer && vec.superlayer != hostLayer) {
+        [vec removeFromSuperlayer];
+        [hostLayer addSublayer:vec];
+    }
+    return vec;
+}
+
+static void MZHideAllOverlays(id canvasView) {
     NSMutableArray<MZTeamPlateLayer *> *pool = MZGetPool(canvasView);
     for (MZTeamPlateLayer *layer in pool) {
         layer.hidden = YES;
+    }
+    CAShapeLayer *vec = objc_getAssociatedObject(canvasView, &kNeckVectorLayerKey);
+    if (vec) {
+        vec.path = NULL;
+        vec.hidden = YES;
     }
 }
 
@@ -269,43 +338,51 @@ static id MZGetProp(id obj, const char *selName) {
 
 // ============================================================================
 // Runtime Hooks on _0x9182cb3 (ESP & Aim Settings UITableViewController)
+//   Section 1 (OVERLAY): adds "Team Badge & Color"
+//   Section 2 (AIM):     adds "Legit Neck Vector"
 // ============================================================================
 
 static NSInteger (*orig_numRows)(id, SEL, UITableView *, NSInteger) = NULL;
 static NSInteger hooked_numRows(id self, SEL _cmd, UITableView *tableView, NSInteger section) {
     NSInteger count = orig_numRows ? orig_numRows(self, _cmd, tableView, section) : 0;
-    if (section == 1) {
+    if (section == 1 || section == 2) {
         return count + 1;
     }
     return count;
 }
 
+static UITableViewCell *MZBuildToggleCell(UITableView *tableView, NSString *reuseId, NSString *title, BOOL isOn, SEL actionSel) {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:reuseId];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.backgroundColor = [UIColor colorWithRed:0.10 green:0.09 blue:0.11 alpha:1.0];
+        cell.textLabel.text = title;
+        cell.textLabel.textColor = [UIColor whiteColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.onTintColor = [UIColor colorWithRed:0.93 green:0.53 blue:0.70 alpha:1.0];
+        [sw addTarget:[MZToggleHandler shared] action:actionSel forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+    }
+    if ([cell.accessoryView isKindOfClass:[UISwitch class]]) {
+        ((UISwitch *)cell.accessoryView).on = isOn;
+    }
+    return cell;
+}
+
 static UITableViewCell *(*orig_cellForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
 static UITableViewCell *hooked_cellForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
-    if (indexPath.section == 1 && orig_numRows) {
-        NSInteger baseCount = orig_numRows(self, sel_registerName("tableView:numberOfRowsInSection:"), tableView, 1);
-        if (indexPath.row == baseCount) {
-            static NSString * const kReuseId = @"MZTeamESPToggleCell";
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kReuseId];
-            if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kReuseId];
-                cell.selectionStyle = UITableViewCellSelectionStyleNone;
-                cell.backgroundColor = [UIColor colorWithRed:0.10 green:0.09 blue:0.11 alpha:1.0];
-                cell.textLabel.text = @"Team Badge & Color";
-                cell.textLabel.textColor = [UIColor whiteColor];
-                cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
-
-                UISwitch *sw = [[UISwitch alloc] init];
-                sw.onTintColor = [UIColor colorWithRed:0.93 green:0.53 blue:0.70 alpha:1.0];
-                [sw addTarget:[MZTeamToggleHandler shared]
-                       action:@selector(toggleChanged:)
-             forControlEvents:UIControlEventValueChanged];
-                cell.accessoryView = sw;
-            }
-            if ([cell.accessoryView isKindOfClass:[UISwitch class]]) {
-                ((UISwitch *)cell.accessoryView).on = MZIsTeamESPEnabled();
-            }
-            return cell;
+    if (orig_numRows) {
+        NSInteger baseCount = orig_numRows(self, sel_registerName("tableView:numberOfRowsInSection:"), tableView, indexPath.section);
+        if (indexPath.section == 1 && indexPath.row == baseCount) {
+            return MZBuildToggleCell(tableView, @"MZTeamESPToggleCell", @"Team Badge & Color",
+                                     MZIsTeamESPEnabled(), @selector(teamToggleChanged:));
+        }
+        if (indexPath.section == 2 && indexPath.row == baseCount) {
+            return MZBuildToggleCell(tableView, @"MZLegitNeckToggleCell", @"Legit Neck Vector",
+                                     MZIsLegitNeckEnabled(), @selector(legitNeckToggleChanged:));
         }
     }
     return orig_cellForRow ? orig_cellForRow(self, _cmd, tableView, indexPath) : [UITableViewCell new];
@@ -317,7 +394,7 @@ static UITableViewCell *hooked_cellForRow(id self, SEL _cmd, UITableView *tableV
 
 static void (*orig_hideMenu)(id, SEL) = NULL;
 static void hooked_hideMenu(id self, SEL _cmd) {
-    MZHideAllPool(self);
+    MZHideAllOverlays(self);
     if (orig_hideMenu) orig_hideMenu(self, _cmd);
 }
 
@@ -341,65 +418,121 @@ static void hooked_frameTick(id self, SEL _cmd) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    if (!MZIsTeamESPEnabled()) {
-        MZHideAllPool(self);
-        [CATransaction commit];
-        return;
-    }
-
-    NSMutableArray<NSValue *> *nameRects = [NSMutableArray arrayWithCapacity:32];
-    if (bgLayer && bgLayer.path) {
-        MZExtractRectsFromPath(bgLayer.path, YES, nameRects);
-    }
-    if (nameRects.count == 0) {
-        if (boxLayer && boxLayer.path) MZExtractRectsFromPath(boxLayer.path, NO, nameRects);
-        if (boxBotLayer && boxBotLayer.path) MZExtractRectsFromPath(boxBotLayer.path, NO, nameRects);
-        if (boxKnockedLayer && boxKnockedLayer.path) MZExtractRectsFromPath(boxKnockedLayer.path, NO, nameRects);
-    }
-
     CALayer *hostLayer = nameLayer.superlayer ?: (bgLayer.superlayer ?: canvas.layer);
-    CGFloat bgZ = bgLayer ? bgLayer.zPosition : 0.0;
-    CGFloat plateZ = MAX(bgZ + 1.0, 50.0);
-    if (nameLayer && nameLayer.zPosition <= plateZ) {
-        nameLayer.zPosition = plateZ + 1.0;
-    }
 
+    // 1. Collect enemy boxes (used for both fallback Team ESP and Legit Neck Vector)
+    NSMutableArray<NSValue *> *enemyBoxes = [NSMutableArray arrayWithCapacity:32];
+    if (boxLayer && boxLayer.path) MZExtractRectsFromPath(boxLayer.path, NO, enemyBoxes);
+    if (boxBotLayer && boxBotLayer.path) MZExtractRectsFromPath(boxBotLayer.path, NO, enemyBoxes);
+    if (boxKnockedLayer && boxKnockedLayer.path) MZExtractRectsFromPath(boxKnockedLayer.path, NO, enemyBoxes);
+
+    // 2. Team Badge & Color Plates
     NSMutableArray<MZTeamPlateLayer *> *pool = MZGetPool(self);
-    NSUInteger count = nameRects.count;
-    for (NSUInteger i = 0; i < count; i++) {
-        MZTeamPlateLayer *plate = nil;
-        if (i < pool.count) {
-            plate = pool[i];
-            if (plate.superlayer != hostLayer) {
-                [plate removeFromSuperlayer];
-                [hostLayer addSublayer:plate];
-            }
-        } else {
-            plate = [MZTeamPlateLayer layer];
-            [hostLayer addSublayer:plate];
-            [pool addObject:plate];
+    if (MZIsTeamESPEnabled()) {
+        NSMutableArray<NSValue *> *nameRects = [NSMutableArray arrayWithCapacity:32];
+        if (bgLayer && bgLayer.path) {
+            MZExtractRectsFromPath(bgLayer.path, YES, nameRects);
         }
-        plate.zPosition = plateZ;
+        if (nameRects.count == 0) {
+            for (NSValue *v in enemyBoxes) {
+                CGRect b = v.CGRectValue;
+                CGRect virtualNameRect = CGRectMake(CGRectGetMidX(b) - 22.0, b.origin.y - 17.0, 44.0, 14.0);
+                [nameRects addObject:[NSValue valueWithCGRect:virtualNameRect]];
+            }
+        }
 
-        CGRect nr = [nameRects[i] CGRectValue];
-        int32_t teamId = (int32_t)((i % 12) + 1);
-        [plate configureWithTeamId:teamId nameRect:nr];
+        CGFloat bgZ = bgLayer ? bgLayer.zPosition : 0.0;
+        CGFloat plateZ = MAX(bgZ + 1.0, 50.0);
+        if (nameLayer && nameLayer.zPosition <= plateZ) {
+            nameLayer.zPosition = plateZ + 1.0;
+        }
+
+        NSUInteger count = nameRects.count;
+        for (NSUInteger i = 0; i < count; i++) {
+            MZTeamPlateLayer *plate = nil;
+            if (i < pool.count) {
+                plate = pool[i];
+                if (plate.superlayer != hostLayer) {
+                    [plate removeFromSuperlayer];
+                    [hostLayer addSublayer:plate];
+                }
+            } else {
+                plate = [MZTeamPlateLayer layer];
+                [hostLayer addSublayer:plate];
+                [pool addObject:plate];
+            }
+            plate.zPosition = plateZ;
+            int32_t teamId = (int32_t)((i % 12) + 1);
+            [plate configureWithTeamId:teamId nameRect:nameRects[i].CGRectValue];
+        }
+        for (NSUInteger i = count; i < pool.count; i++) {
+            pool[i].hidden = YES;
+        }
+    } else {
+        for (MZTeamPlateLayer *layer in pool) {
+            layer.hidden = YES;
+        }
     }
 
-    for (NSUInteger i = count; i < pool.count; i++) {
-        pool[i].hidden = YES;
+    // 3. Legit Neck Vector Guide (aims gently to Neck @ 22% from top of nearest box within FOV)
+    CAShapeLayer *vecLayer = MZGetNeckVectorLayer(self, hostLayer);
+    if (MZIsLegitNeckEnabled() && enemyBoxes.count > 0) {
+        CGRect bounds = canvas.bounds;
+        CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+        double fovRadius = [[NSUserDefaults standardUserDefaults] doubleForKey:@"FovSize"];
+        if (fovRadius < 25.0 || fovRadius > 160.0) fovRadius = 75.0;
+
+        CGPoint bestNeck = CGPointZero;
+        CGFloat bestDist = (CGFloat)fovRadius;
+        BOOL found = NO;
+
+        for (NSValue *v in enemyBoxes) {
+            CGRect b = v.CGRectValue;
+            // Neck point sits at horizontal center, ~22% down from top of enemy bounding box
+            CGPoint neckPt = CGPointMake(CGRectGetMidX(b), b.origin.y + b.size.height * 0.22);
+            CGFloat dx = neckPt.x - center.x;
+            CGFloat dy = neckPt.y - center.y;
+            CGFloat dist = hypot(dx, dy);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestNeck = neckPt;
+                found = YES;
+            }
+        }
+
+        if (found) {
+            CGMutablePathRef p = CGPathCreateMutable();
+            // Subtle vector line from screen center to target neck
+            CGPathMoveToPoint(p, NULL, center.x, center.y);
+            CGPathAddLineToPoint(p, NULL, bestNeck.x, bestNeck.y);
+            // Small neck anchor dot (radius 3pt) for easy drag-up
+            CGPathAddEllipseInRect(p, NULL, CGRectMake(bestNeck.x - 3.0, bestNeck.y - 3.0, 6.0, 6.0));
+            vecLayer.path = p;
+            vecLayer.hidden = NO;
+            CGPathRelease(p);
+        } else {
+            vecLayer.path = NULL;
+            vecLayer.hidden = YES;
+        }
+    } else {
+        vecLayer.path = NULL;
+        vecLayer.hidden = YES;
     }
 
     [CATransaction commit];
 }
 
 // ============================================================================
-// Hook installation in +load (runs immediately before main / HUD boot)
+// Hook installation in +load
 // ============================================================================
 
 static void MZInstallHooksOnce(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        if (MZIsLegitNeckEnabled()) {
+            MZApplyLegitNeckPreset(YES);
+        }
+
         Class settingsCls = objc_getClass("_0x9182cb3");
         if (settingsCls) {
             Method mNumRows = class_getInstanceMethod(settingsCls, sel_registerName("tableView:numberOfRowsInSection:"));
