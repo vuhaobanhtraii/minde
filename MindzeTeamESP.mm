@@ -107,15 +107,16 @@ static void MZApplyLegitNeckPreset(BOOL enabled) {
     [ud setBool:YES forKey:@"AntiCrashRAM"];
 
     if (enabled) {
-        // Disable blatant/risky memory aim & weapon/movement mods
-        [ud setBool:NO forKey:@"Aimbot"];
+        // Disable risky weapon/movement mods
         [ud setBool:NO forKey:@"Norecoil"];
         [ud setBool:NO forKey:@"FastReload"];
         [ud setBool:NO forKey:@"InstantHeal"];
         [ud setBool:NO forKey:@"FastWeaponSwitch"];
 
-        // Tight legit Neck assist profile
+        // Enable Mindze's Aim engine + FOV circle in tight Legit Neck profile
+        [ud setBool:YES forKey:@"Aimbot"];
         [ud setBool:YES forKey:@"Aimbot_Lite"];
+        [ud setBool:YES forKey:@"Fov"];
         [ud setInteger:1 forKey:@"AimPos"]; // 1 = NECK
         double curFov = [ud doubleForKey:@"FovSize"];
         if (curFov <= 10.0 || curFov > 65.0) {
