@@ -238,6 +238,83 @@ static int32_t MZResolveTeamIdFromTextOrFallback(NSString *rawText, NSString **o
 }
 
 // ============================================================================
+// Settings Preference (shown in Mindze -> ESP & Aim -> OVERLAY)
+// ============================================================================
+
+static NSString * const kMZTeamESPEnabledKey = @"MZTeamESPEnabled";
+
+static BOOL MZIsTeamESPEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kMZTeamESPEnabledKey] == nil) {
+        return YES; // enabled by default
+    }
+    return [ud boolForKey:kMZTeamESPEnabledKey];
+}
+
+@interface MZTeamToggleHandler : NSObject
++ (instancetype)shared;
+- (void)toggleChanged:(UISwitch *)sender;
+@end
+
+@implementation MZTeamToggleHandler
++ (instancetype)shared {
+    static MZTeamToggleHandler *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [MZTeamToggleHandler new]; });
+    return inst;
+}
+- (void)toggleChanged:(UISwitch *)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kMZTeamESPEnabledKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+@end
+
+// ============================================================================
+// Runtime Hooks on _0x9182cb3 (ESP & Aim Settings UITableViewController)
+// Adds "Team Badge & Color" toggle at the bottom of Section 1 (OVERLAY)
+// ============================================================================
+
+static NSInteger (*orig_numRows)(id, SEL, UITableView *, NSInteger) = NULL;
+static NSInteger hooked_numRows(id self, SEL _cmd, UITableView *tableView, NSInteger section) {
+    NSInteger count = orig_numRows ? orig_numRows(self, _cmd, tableView, section) : 0;
+    if (section == 1) {
+        return count + 1;
+    }
+    return count;
+}
+
+static UITableViewCell *(*orig_cellForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
+static UITableViewCell *hooked_cellForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    if (indexPath.section == 1 && orig_numRows) {
+        NSInteger baseCount = orig_numRows(self, sel_registerName("tableView:numberOfRowsInSection:"), tableView, 1);
+        if (indexPath.row == baseCount) {
+            static NSString * const kReuseId = @"MZTeamESPToggleCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kReuseId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kReuseId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.backgroundColor = [UIColor colorWithRed:0.10 green:0.09 blue:0.11 alpha:1.0];
+                cell.textLabel.text = @"Team Badge & Color";
+                cell.textLabel.textColor = [UIColor whiteColor];
+                cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+
+                UISwitch *sw = [[UISwitch alloc] init];
+                sw.onTintColor = [UIColor colorWithRed:0.93 green:0.53 blue:0.70 alpha:1.0];
+                [sw addTarget:[MZTeamToggleHandler shared]
+                       action:@selector(toggleChanged:)
+             forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
+            }
+            if ([cell.accessoryView isKindOfClass:[UISwitch class]]) {
+                ((UISwitch *)cell.accessoryView).on = MZIsTeamESPEnabled();
+            }
+            return cell;
+        }
+    }
+    return orig_cellForRow ? orig_cellForRow(self, _cmd, tableView, indexPath) : [UITableViewCell new];
+}
+
+// ============================================================================
 // Runtime Hooks on _0x91ced25 (MindzeESPCanvasView)
 // ============================================================================
 
@@ -249,8 +326,8 @@ static void hooked_hideMenu(id self, SEL _cmd) {
 
 static void (*orig_drawText)(id, SEL, NSString *, CGRect, UIColor *, CGFloat, BOOL) = NULL;
 static void hooked_drawText(id self, SEL _cmd, NSString *text, CGRect frame, UIColor *color, CGFloat fontSize, BOOL flag) {
-    // Only replace enemy nameplate text (skip status/alert numbers or tiny strings)
-    if (text.length >= 2 && frame.size.width >= 30.0) {
+    // Only replace enemy nameplate text when Team ESP toggle is ON
+    if (MZIsTeamESPEnabled() && text.length >= 2 && frame.size.width >= 30.0) {
         UIView *canvas = nil;
         SEL canvasSel = sel_registerName("secureCanvas");
         if ([self respondsToSelector:canvasSel]) {
@@ -305,7 +382,23 @@ static void hooked_frameTick(id self, SEL _cmd) {
 
 __attribute__((constructor))
 static void MZTeamESPInit(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 1. Hook ESP & Aim Settings VC (_0x9182cb3) to show "Team Badge & Color" switch
+        Class settingsCls = objc_getClass("_0x9182cb3");
+        if (settingsCls) {
+            Method mNumRows = class_getInstanceMethod(settingsCls, sel_registerName("tableView:numberOfRowsInSection:"));
+            if (mNumRows) {
+                orig_numRows = (NSInteger (*)(id, SEL, UITableView *, NSInteger))method_getImplementation(mNumRows);
+                method_setImplementation(mNumRows, (IMP)hooked_numRows);
+            }
+            Method mCell = class_getInstanceMethod(settingsCls, sel_registerName("tableView:cellForRowAtIndexPath:"));
+            if (mCell) {
+                orig_cellForRow = (UITableViewCell *(*)(id, SEL, UITableView *, NSIndexPath *))method_getImplementation(mCell);
+                method_setImplementation(mCell, (IMP)hooked_cellForRow);
+            }
+        }
+
+        // 2. Hook ESP Canvas View (_0x91ced25)
         Class espCls = objc_getClass("_0x91ced25");
         if (!espCls) return;
 
