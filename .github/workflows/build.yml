@@ -1,0 +1,37 @@
+name: Build MindzeTeamESP dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile MindzeTeamESP.dylib (arm64 iOS)
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -install_name "@executable_path/MindzeTeamESP.dylib" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            MindzeTeamESP.mm \
+            -o MindzeTeamESP.dylib
+          lipo -info MindzeTeamESP.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MindzeTeamESP-dylib
+          path: MindzeTeamESP.dylib
