@@ -1,0 +1,8 @@
+Package: com.mindze.teamesp
+Name: MindzeTeamESP
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Team ID badge and team-colored nameplate ESP overlay for Mindze
+Maintainer: local
+Author: local
+Section: Tweaks
