@@ -1,20 +1,24 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <stdint.h>
 #import <math.h>
+#import <unistd.h>
 
 // ============================================================================
-// MindzeTeamESP v4 — Team Badge + Legit Neck Vector Assist for Mindze
-// Features:
-//   1. ESP & Aim -> OVERLAY: "Team Badge & Color" toggle
-//   2. ESP & Aim -> AIM:     "Legit Neck Vector" toggle
-//      - Disables blatant/silent aim & memory mods (Norecoil/FastReload/etc.)
-//      - Enforces NECK target profile (AimPos=1, Aimbot_Lite=YES, safe FOV/HS)
-//      - Draws subtle legit vector guide + neck anchor dot to nearest target
-//        inside legit FOV (pure overlay assist, zero camera memory writes).
+// MindzeTeamESP v5 — Cleanest Footprint + Legit Neck Assist + Team ESP
+// Hardening in v5:
+//   - Zero /tmp/ files: unlinks any old /tmp/mz_*.txt & uses CFPreferences
+//     (com.tranminhduc.ff) for cross-process sync between App & HUD daemon
+//   - Tight Legit Neck profile: Aimbot_Lite=YES, AimPos=1 (NECK),
+//     FovSize<=65, HeadshotRate<=30, AimDistance<=100
+//   - Disables blatant/risky mods: Aimbot, Norecoil, FastReload, InstantHeal,
+//     FastWeaponSwitch
+//   - Enables environment hygiene: AntiBanMax, AutoVarCleanBeforeHUD,
+//     AutoCleanRAMPeriodic, AntiCrashRAM
 // ============================================================================
 
 typedef struct {
@@ -45,68 +49,92 @@ static inline MZTeamColor MZColorForTeam(int32_t teamId) {
 }
 
 // ============================================================================
-// Cross-process Settings Preferences (Main App <-> HUD Daemon)
+// Clean CFPreferences Storage (no /tmp files)
 // ============================================================================
 
-static NSString * const kMZTeamESPEnabledKey   = @"MZTeamESPEnabled";
-static NSString * const kMZTeamESPFlagPath     = @"/tmp/mz_teamesp_enabled.txt";
-static NSString * const kMZLegitNeckAimKey     = @"MZLegitNeckAimEnabled";
-static NSString * const kMZLegitNeckFlagPath   = @"/tmp/mz_legit_neck_enabled.txt";
+static CFStringRef const kMZAppDomain         = CFSTR("com.tranminhduc.ff");
+static NSString * const kMZTeamESPEnabledKey  = @"MZTeamESPEnabled";
+static NSString * const kMZLegitNeckAimKey    = @"MZLegitNeckAimEnabled";
 
-static BOOL MZReadFlag(NSString *path, NSString *udKey, BOOL defaultVal) {
-    NSString *flag = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (flag.length > 0) {
-        return [flag hasPrefix:@"1"];
+static BOOL MZReadBoolPref(NSString *key, BOOL defaultVal) {
+    CFPreferencesAppSynchronize(kMZAppDomain);
+    CFPropertyListRef val = CFPreferencesCopyAppValue((__bridge CFStringRef)key, kMZAppDomain);
+    if (val) {
+        BOOL res = defaultVal;
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            res = CFBooleanGetValue((CFBooleanRef)val);
+        } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            int n = 0;
+            CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n);
+            res = (n != 0);
+        }
+        CFRelease(val);
+        return res;
     }
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:udKey] != nil) {
-        return [ud boolForKey:udKey];
+    if ([ud objectForKey:key] != nil) {
+        return [ud boolForKey:key];
     }
     return defaultVal;
 }
 
-static void MZWriteFlag(NSString *path, NSString *udKey, BOOL val) {
-    [[NSUserDefaults standardUserDefaults] setBool:val forKey:udKey];
+static void MZWriteBoolPref(NSString *key, BOOL val) {
+    CFPreferencesSetAppValue((__bridge CFStringRef)key, val ? kCFBooleanTrue : kCFBooleanFalse, kMZAppDomain);
+    CFPreferencesAppSynchronize(kMZAppDomain);
+    [[NSUserDefaults standardUserDefaults] setBool:val forKey:key];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [(val ? @"1" : @"0") writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 static BOOL MZIsTeamESPEnabled(void) {
-    return MZReadFlag(kMZTeamESPFlagPath, kMZTeamESPEnabledKey, YES);
+    return MZReadBoolPref(kMZTeamESPEnabledKey, YES);
 }
 
 static BOOL MZIsLegitNeckEnabled(void) {
-    return MZReadFlag(kMZLegitNeckFlagPath, kMZLegitNeckAimKey, YES);
+    return MZReadBoolPref(kMZLegitNeckAimKey, YES);
+}
+
+static void MZCleanupLegacyTmpFiles(void) {
+    unlink("/tmp/mz_teamesp_enabled.txt");
+    unlink("/tmp/mz_legit_neck_enabled.txt");
 }
 
 static void MZApplyLegitNeckPreset(BOOL enabled) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    // Always enforce environment hygiene flags
+    [ud setBool:YES forKey:@"AntiBanMax"];
+    [ud setBool:YES forKey:@"AutoVarCleanBeforeHUD"];
+    [ud setBool:YES forKey:@"AutoCleanRAMPeriodic"];
+    [ud setBool:YES forKey:@"AntiCrashRAM"];
+
     if (enabled) {
-        // Disable blatant/risky memory aim & mods
+        // Disable blatant/risky memory aim & weapon/movement mods
         [ud setBool:NO forKey:@"Aimbot"];
         [ud setBool:NO forKey:@"Norecoil"];
         [ud setBool:NO forKey:@"FastReload"];
         [ud setBool:NO forKey:@"InstantHeal"];
         [ud setBool:NO forKey:@"FastWeaponSwitch"];
-        // Enforce legit Neck profile
+
+        // Tight legit Neck assist profile
         [ud setBool:YES forKey:@"Aimbot_Lite"];
         [ud setInteger:1 forKey:@"AimPos"]; // 1 = NECK
-        [ud setBool:YES forKey:@"AntiBanMax"];
-        [ud setBool:YES forKey:@"AutoVarCleanBeforeHUD"];
         double curFov = [ud doubleForKey:@"FovSize"];
-        if (curFov <= 10.0 || curFov > 75.0) {
-            [ud setDouble:65.0 forKey:@"FovSize"];
+        if (curFov <= 10.0 || curFov > 65.0) {
+            [ud setDouble:60.0 forKey:@"FovSize"];
         }
         double curHs = [ud doubleForKey:@"HeadshotRate"];
-        if (curHs <= 0.0 || curHs > 35.0) {
-            [ud setDouble:30.0 forKey:@"HeadshotRate"];
+        if (curHs <= 0.0 || curHs > 30.0) {
+            [ud setDouble:28.0 forKey:@"HeadshotRate"];
         }
         double curDist = [ud doubleForKey:@"AimDistance"];
-        if (curDist <= 10.0 || curDist > 120.0) {
-            [ud setDouble:100.0 forKey:@"AimDistance"];
+        if (curDist <= 10.0 || curDist > 100.0) {
+            [ud setDouble:95.0 forKey:@"AimDistance"];
         }
         [ud synchronize];
+        CFPreferencesAppSynchronize(kMZAppDomain);
         [[NSNotificationCenter defaultCenter] postNotificationName:@"AimPosChangedNotification" object:nil];
+    } else {
+        [ud synchronize];
+        CFPreferencesAppSynchronize(kMZAppDomain);
     }
 }
 
@@ -124,10 +152,10 @@ static void MZApplyLegitNeckPreset(BOOL enabled) {
     return inst;
 }
 - (void)teamToggleChanged:(UISwitch *)sender {
-    MZWriteFlag(kMZTeamESPFlagPath, kMZTeamESPEnabledKey, sender.isOn);
+    MZWriteBoolPref(kMZTeamESPEnabledKey, sender.isOn);
 }
 - (void)legitNeckToggleChanged:(UISwitch *)sender {
-    MZWriteFlag(kMZLegitNeckFlagPath, kMZLegitNeckAimKey, sender.isOn);
+    MZWriteBoolPref(kMZLegitNeckAimKey, sender.isOn);
     MZApplyLegitNeckPreset(sender.isOn);
 }
 @end
@@ -302,7 +330,7 @@ static CAShapeLayer *MZGetNeckVectorLayer(id canvasView, CALayer *hostLayer) {
     if (!vec) {
         vec = [CAShapeLayer layer];
         vec.contentsScale = [UIScreen mainScreen].scale;
-        vec.strokeColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.65 alpha:0.92].CGColor;
+        vec.strokeColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.65 alpha:0.90].CGColor;
         vec.fillColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.65 alpha:0.85].CGColor;
         vec.lineWidth = 1.4;
         vec.zPosition = 200.0;
@@ -338,8 +366,6 @@ static id MZGetProp(id obj, const char *selName) {
 
 // ============================================================================
 // Runtime Hooks on _0x9182cb3 (ESP & Aim Settings UITableViewController)
-//   Section 1 (OVERLAY): adds "Team Badge & Color"
-//   Section 2 (AIM):     adds "Legit Neck Vector"
 // ============================================================================
 
 static NSInteger (*orig_numRows)(id, SEL, UITableView *, NSInteger) = NULL;
@@ -420,13 +446,11 @@ static void hooked_frameTick(id self, SEL _cmd) {
 
     CALayer *hostLayer = nameLayer.superlayer ?: (bgLayer.superlayer ?: canvas.layer);
 
-    // 1. Collect enemy boxes (used for both fallback Team ESP and Legit Neck Vector)
     NSMutableArray<NSValue *> *enemyBoxes = [NSMutableArray arrayWithCapacity:32];
     if (boxLayer && boxLayer.path) MZExtractRectsFromPath(boxLayer.path, NO, enemyBoxes);
     if (boxBotLayer && boxBotLayer.path) MZExtractRectsFromPath(boxBotLayer.path, NO, enemyBoxes);
     if (boxKnockedLayer && boxKnockedLayer.path) MZExtractRectsFromPath(boxKnockedLayer.path, NO, enemyBoxes);
 
-    // 2. Team Badge & Color Plates
     NSMutableArray<MZTeamPlateLayer *> *pool = MZGetPool(self);
     if (MZIsTeamESPEnabled()) {
         NSMutableArray<NSValue *> *nameRects = [NSMutableArray arrayWithCapacity:32];
@@ -474,13 +498,12 @@ static void hooked_frameTick(id self, SEL _cmd) {
         }
     }
 
-    // 3. Legit Neck Vector Guide (aims gently to Neck @ 22% from top of nearest box within FOV)
     CAShapeLayer *vecLayer = MZGetNeckVectorLayer(self, hostLayer);
     if (MZIsLegitNeckEnabled() && enemyBoxes.count > 0) {
         CGRect bounds = canvas.bounds;
         CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
         double fovRadius = [[NSUserDefaults standardUserDefaults] doubleForKey:@"FovSize"];
-        if (fovRadius < 25.0 || fovRadius > 160.0) fovRadius = 75.0;
+        if (fovRadius < 25.0 || fovRadius > 120.0) fovRadius = 60.0;
 
         CGPoint bestNeck = CGPointZero;
         CGFloat bestDist = (CGFloat)fovRadius;
@@ -488,7 +511,6 @@ static void hooked_frameTick(id self, SEL _cmd) {
 
         for (NSValue *v in enemyBoxes) {
             CGRect b = v.CGRectValue;
-            // Neck point sits at horizontal center, ~22% down from top of enemy bounding box
             CGPoint neckPt = CGPointMake(CGRectGetMidX(b), b.origin.y + b.size.height * 0.22);
             CGFloat dx = neckPt.x - center.x;
             CGFloat dy = neckPt.y - center.y;
@@ -502,10 +524,8 @@ static void hooked_frameTick(id self, SEL _cmd) {
 
         if (found) {
             CGMutablePathRef p = CGPathCreateMutable();
-            // Subtle vector line from screen center to target neck
             CGPathMoveToPoint(p, NULL, center.x, center.y);
             CGPathAddLineToPoint(p, NULL, bestNeck.x, bestNeck.y);
-            // Small neck anchor dot (radius 3pt) for easy drag-up
             CGPathAddEllipseInRect(p, NULL, CGRectMake(bestNeck.x - 3.0, bestNeck.y - 3.0, 6.0, 6.0));
             vecLayer.path = p;
             vecLayer.hidden = NO;
@@ -529,9 +549,8 @@ static void hooked_frameTick(id self, SEL _cmd) {
 static void MZInstallHooksOnce(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        if (MZIsLegitNeckEnabled()) {
-            MZApplyLegitNeckPreset(YES);
-        }
+        MZCleanupLegacyTmpFiles();
+        MZApplyLegitNeckPreset(MZIsLegitNeckEnabled());
 
         Class settingsCls = objc_getClass("_0x9182cb3");
         if (settingsCls) {
